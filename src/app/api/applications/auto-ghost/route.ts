@@ -17,7 +17,7 @@ export async function POST() {
       message:
         result.markedCount > 0
           ? `Auto-marked ${result.markedCount} application(s) as Ghosted (30+ days with no response)`
-          : "No applications reached the 30-day inactivity threshold",
+          : "No applications have gone 30 days without a response",
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Internal Server Error";
