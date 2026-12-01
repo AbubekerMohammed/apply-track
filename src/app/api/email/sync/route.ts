@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
+import { syncResponse } from "@/lib/email/sync-response";
 import { syncUserInboxes } from "@/lib/email/sync-user";
 
-// A first 90-day sync can fetch several hundred messages.
+// A sync fetches at most 150 Gmail messages, paced to stay under the quota.
 export const maxDuration = 300;
 
 export async function POST() {
@@ -11,21 +12,5 @@ export async function POST() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const outcome = await syncUserInboxes(session.user.id);
-
-  if (outcome.syncedProviders.length === 0 && outcome.errors.length === 0) {
-    return NextResponse.json(
-      { error: "No inbox connected. Connect Gmail or Outlook first." },
-      { status: 400 }
-    );
-  }
-
-  if (outcome.syncedProviders.length === 0) {
-    return NextResponse.json(
-      { error: outcome.errors.map((e) => e.message).join(" "), errors: outcome.errors },
-      { status: 502 }
-    );
-  }
-
-  return NextResponse.json({ success: true, ...outcome });
+  return syncResponse(await syncUserInboxes(session.user.id));
 }

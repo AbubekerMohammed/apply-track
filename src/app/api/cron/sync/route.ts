@@ -27,7 +27,13 @@ export async function GET(req: Request) {
   let failed = 0;
   for (const { userId } of mailUsers) {
     try {
-      const outcome = await syncUserInboxes(userId, 7);
+      // Same 30-day window as manual sync, so a first sync stopped by the
+      // per-run cap finishes over the following days without another click.
+      // Already-saved and skipped messages aren't re-fetched, so a caught-up
+      // inbox only costs the listing calls.
+      const outcome = await syncUserInboxes(userId);
+      // A manual sync already running for this user covers today's mail.
+      if (outcome.alreadyRunning) continue;
       if (outcome.errors.length) failed++;
       else synced++;
     } catch (err) {
