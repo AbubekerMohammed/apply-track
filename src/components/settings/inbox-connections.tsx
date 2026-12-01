@@ -37,7 +37,7 @@ const MAX_SYNC_ROUNDS = 20;
 /** Used if the server asks to continue without saying how long to wait. */
 const DEFAULT_RETRY_SECONDS = 60;
 
-/** Progress shown while auto-sync waits between rounds. */
+/** Progress shown for the whole sync, including the first request; secondsLeft is 0 while a request runs. */
 interface AutoSyncProgress {
   fetched: number;
   secondsLeft: number;
@@ -132,7 +132,8 @@ export function InboxConnections({ gmail, outlook, notice }: InboxConnectionsPro
     setSyncing(true);
     setSyncResult(null);
     setMessage(null);
-    setAutoSync(null);
+    // Shown from the start, so Stop is available during the first request too.
+    setAutoSync({ fetched: 0, secondsLeft: 0 });
 
     const totals = { ...EMPTY_SUMMARY };
     let fetched = 0;
@@ -189,6 +190,8 @@ export function InboxConnections({ gmail, outlook, notice }: InboxConnectionsPro
     } catch {
       if (signal.reason === "unmounted") return;
       if (signal.reason === "stopped") {
+        // A round stopped mid-request still finishes and saves on the server.
+        router.refresh();
         setMessage({
           kind: "success",
           text: `Sync stopped after ${plural(fetched)}. Click Sync Now to continue.`,
@@ -240,7 +243,9 @@ export function InboxConnections({ gmail, outlook, notice }: InboxConnectionsPro
           <span className="flex-1">
             {autoSync.secondsLeft > 0
               ? `Synced ${plural(autoSync.fetched)} so far, continuing in ${autoSync.secondsLeft}s…`
-              : `Synced ${plural(autoSync.fetched)} so far, continuing…`}
+              : autoSync.fetched > 0
+                ? `Synced ${plural(autoSync.fetched)} so far, continuing…`
+                : "Syncing inboxes…"}
           </span>
           <button
             type="button"
@@ -374,7 +379,7 @@ export function InboxConnections({ gmail, outlook, notice }: InboxConnectionsPro
             ) : (
               <RefreshCw className="w-3.5 h-3.5" />
             )}
-            <span>{syncing ? (autoSync ? "Auto-syncing..." : "Syncing Inboxes...") : "Sync Now"}</span>
+            <span>{syncing ? "Syncing Inboxes..." : "Sync Now"}</span>
           </button>
         </div>
       )}

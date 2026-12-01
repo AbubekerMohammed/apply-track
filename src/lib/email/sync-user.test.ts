@@ -99,16 +99,18 @@ function googleError(status: number, reason: string) {
  * application confirmations; everything else is a newsletter (unrelated).
  * After `rateLimitAfter` successful message fetches, every request is rate limited.
  */
-function gmail(ids: string[], opts: { rateLimitAfter?: number; onGet?: () => void } = {}) {
+function gmail(ids: string[], opts: { rateLimitAfter?: number; failAfter?: number; onGet?: () => void } = {}) {
   let gets = 0;
   return mock.method(globalThis, "fetch", async (input: string | URL) => {
     const url = new URL(String(input));
     if (url.pathname.endsWith("/messages")) {
-      const board = (url.searchParams.get("q") ?? "").includes("linkedin");
-      return Response.json({ messages: board ? [] : ids.map((id) => ({ id })) });
+      return Response.json({ messages: ids.map((id) => ({ id })) });
     }
     if (opts.rateLimitAfter !== undefined && gets >= opts.rateLimitAfter) {
       return googleError(429, "rateLimitExceeded");
+    }
+    if (opts.failAfter !== undefined && gets >= opts.failAfter) {
+      return googleError(500, "backendError");
     }
     gets++;
     opts.onGet?.();
@@ -176,8 +178,8 @@ describe("syncUserInboxes", () => {
     fakeDb({ skipped: ["n1", "n2", "n3"] });
     const fetchMock = gmail(newestFirst(5));
     const outcome = await syncUserInboxes("u1");
-    // 2 list calls + only n4 and n5
-    assert.equal(fetchMock.mock.callCount(), 4);
+    // 1 list call + only n4 and n5
+    assert.equal(fetchMock.mock.callCount(), 3);
     assert.equal(outcome.fetched, 2);
   });
 
@@ -207,6 +209,16 @@ describe("syncUserInboxes", () => {
     assert.deepEqual(outcome.errors, []);
     assert.deepEqual(outcome.syncedProviders, ["gmail"]);
     assert.equal(db.lockedAt, null, "lock released");
+  });
+
+  it("reports batches saved before a non-rate-limit failure", async () => {
+    const { db } = fakeDb();
+    gmail(newestFirst(40), { failAfter: 12 });
+    const outcome = await syncUserInboxes("u1");
+    assert.equal(outcome.fetched, 10);
+    assert.equal(db.skipped.length, 10);
+    assert.equal(outcome.errors.length, 1);
+    assert.deepEqual(outcome.syncedProviders, []);
   });
 
   it("refuses to start while another sync holds the lock", async () => {

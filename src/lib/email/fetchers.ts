@@ -1,8 +1,10 @@
 import { NormalizedEmailMessage } from "./email-provider";
 import { getValidAccessToken, MailAuthError, MailConfigError, MailProvider } from "./oauth";
 
-// How many matching Gmail IDs to list per query; listing is cheap compared with fetching.
-const GMAIL_MAX_LISTED = 500;
+// Safety limit on how many matching Gmail IDs to list (10 pages of 500, 50 quota
+// units). The whole window is listed so the oldest unseen messages are reachable
+// however many newer ones there are; listing is cheap compared with fetching.
+const GMAIL_MAX_LISTED = 5000;
 // Message fetches per sync. Anything beyond this is picked up by the next sync,
 // because already-processed IDs are skipped.
 const GMAIL_MAX_FETCHES_PER_SYNC = 150;
@@ -169,6 +171,7 @@ export async function getJson(url: string, accessToken: string, signal?: AbortSi
   }
 }
 
+/** Lists matching IDs newest first, following pages up to `limit`. */
 async function listGmailIds(accessToken: string, query: string, limit: number) {
   const ids: string[] = [];
   let pageToken: string | undefined;
@@ -181,7 +184,7 @@ async function listGmailIds(accessToken: string, query: string, limit: number) {
     for (const m of page.messages ?? []) ids.push(m.id);
     pageToken = page.nextPageToken;
   } while (pageToken && ids.length < limit);
-  return ids;
+  return { ids, truncated: Boolean(pageToken) };
 }
 
 /** Clock used to pace Gmail batches; tests replace it to avoid real waits. */
@@ -202,15 +205,6 @@ export interface FetchSummary {
   rateLimited: boolean;
 }
 
-/** Interleaves lists, keeping each list's own order. */
-function interleave<T>(...lists: T[][]): T[] {
-  const out: T[] = [];
-  for (let i = 0; lists.some((l) => i < l.length); i++) {
-    for (const l of lists) if (i < l.length) out.push(l[i]);
-  }
-  return out;
-}
-
 export async function fetchGmailMessages(
   accessToken: string,
   daysBack: number,
@@ -218,25 +212,24 @@ export async function fetchGmailMessages(
   onBatch: BatchHandler,
   deps: { sleep: (ms: number) => Promise<void>; now: () => number } = pacing
 ): Promise<FetchSummary> {
-  const window = `newer_than:${daysBack}d`;
-  let keywordIds: string[];
-  let boardIds: string[];
+  // One combined query, so Gmail returns a single list in date order. (Two
+  // separate lists can't be merged by date without fetching every message.)
+  const query = `newer_than:${daysBack}d ((${GMAIL_KEYWORD_QUERY}) OR (${GMAIL_JOB_BOARD_QUERY}))`;
+  let listed: Awaited<ReturnType<typeof listGmailIds>>;
   try {
-    [keywordIds, boardIds] = await Promise.all([
-      listGmailIds(accessToken, `${window} ${GMAIL_KEYWORD_QUERY}`, GMAIL_MAX_LISTED),
-      listGmailIds(accessToken, `${window} ${GMAIL_JOB_BOARD_QUERY}`, GMAIL_MAX_LISTED),
-    ]);
+    listed = await listGmailIds(accessToken, query, GMAIL_MAX_LISTED);
   } catch (err) {
     if (err instanceof MailRateLimitError) return { fetched: 0, moreRemaining: true, rateLimited: true };
     throw err;
+  }
+  if (listed.truncated) {
+    console.warn(`Gmail listing hit ${GMAIL_MAX_LISTED} matches; older messages in the window are skipped`);
   }
 
   // Gmail lists newest first. Fetch oldest first so a confirmation is saved before
   // the rejection or interview invite that follows it, including across syncs
   // when the per-sync cap leaves a backlog.
-  const pending = [
-    ...new Set(interleave([...keywordIds].reverse(), [...boardIds].reverse())),
-  ].filter((id) => !skipIds.has(id));
+  const pending = [...listed.ids].reverse().filter((id) => !skipIds.has(id));
   const ids = pending.slice(0, GMAIL_MAX_FETCHES_PER_SYNC);
 
   let fetched = 0;
@@ -309,7 +302,10 @@ function toGmailMessage(msg: GmailMessage): NormalizedEmailMessage {
   };
 }
 
-async function fetchOutlook(
+/** Outlook messages are handed to the batch handler this many at a time, oldest first. */
+const OUTLOOK_BATCH_SIZE = 50;
+
+export async function fetchOutlookMessages(
   accessToken: string,
   daysBack: number,
   skipIds: Set<string>,
@@ -323,20 +319,23 @@ async function fetchOutlook(
   url.searchParams.set("$select", "id,conversationId,receivedDateTime,from,subject,bodyPreview");
   url.searchParams.set("$top", "100");
 
-  let fetched = 0;
+  const messages: NormalizedEmailMessage[] = [];
   let scanned = 0;
   let next: string | undefined = url.toString();
   // Outlook can't keyword-filter alongside a date filter, so page through the
   // window (metadata only) and let the classifier discard unrelated mail.
+  // Pages arrive newest first, so collect them all before saving anything:
+  // saving page by page would file an interview invite before the
+  // confirmation on the next page that creates its application.
   while (next && scanned < OUTLOOK_MAX_MESSAGES) {
     let page;
     try {
       page = await getJson(next, accessToken);
     } catch (err) {
-      if (err instanceof MailRateLimitError) return { fetched, moreRemaining: true, rateLimited: true };
+      // Nothing saved yet; the next sync starts over.
+      if (err instanceof MailRateLimitError) return { fetched: 0, moreRemaining: true, rateLimited: true };
       throw err;
     }
-    const messages: NormalizedEmailMessage[] = [];
     for (const m of page.value ?? []) {
       scanned++;
       if (skipIds.has(m.id)) continue;
@@ -351,10 +350,14 @@ async function fetchOutlook(
         snippet: m.bodyPreview ?? "",
       });
     }
-    await onBatch(messages);
-    fetched += messages.length;
     next = page["@odata.nextLink"];
   }
+
+  messages.sort((a, b) => a.date.getTime() - b.date.getTime());
+  for (let i = 0; i < messages.length; i += OUTLOOK_BATCH_SIZE) {
+    await onBatch(messages.slice(i, i + OUTLOOK_BATCH_SIZE));
+  }
+  const fetched = messages.length;
   // Outlook re-scans the window from the newest message every run, so hitting the
   // scan cap isn't a backlog that another click would work through.
   return { fetched, moreRemaining: false, rateLimited: false };
@@ -385,5 +388,5 @@ export async function fetchRecentMessages(
   const { accessToken } = await getValidAccessToken(userId, provider);
   return provider === "gmail"
     ? fetchGmailMessages(accessToken, daysBack, skipIds, onBatch)
-    : fetchOutlook(accessToken, daysBack, skipIds, onBatch);
+    : fetchOutlookMessages(accessToken, daysBack, skipIds, onBatch);
 }

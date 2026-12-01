@@ -104,13 +104,14 @@ export async function syncUserInboxes(userId: string, daysBack = 30): Promise<Us
             for (const key of Object.keys(outcome.result) as Array<keyof SyncResult>) {
               outcome.result[key] += r[key];
             }
+            // Counted as each batch is saved, so a later failure still reports it.
+            outcome.fetched += messages.length;
           },
           daysBack,
           new Set([...known, ...skipped].map((e) => e.messageId))
         );
 
         outcome.syncedProviders.push(p);
-        outcome.fetched += summary.fetched;
         if (summary.moreRemaining) outcome.moreRemaining = true;
         if (summary.rateLimited) {
           outcome.rateLimited = true;

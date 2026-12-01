@@ -8,11 +8,12 @@ type Fetchers = typeof import("./fetchers");
 type OAuth = typeof import("./oauth");
 let getJson: Fetchers["getJson"];
 let fetchGmailMessages: Fetchers["fetchGmailMessages"];
+let fetchOutlookMessages: Fetchers["fetchOutlookMessages"];
 let MailAuthError: OAuth["MailAuthError"];
 let MailConfigError: OAuth["MailConfigError"];
 
 before(async () => {
-  ({ getJson, fetchGmailMessages } = await import("./fetchers"));
+  ({ getJson, fetchGmailMessages, fetchOutlookMessages } = await import("./fetchers"));
   ({ MailAuthError, MailConfigError } = await import("./oauth"));
 });
 
@@ -127,14 +128,21 @@ describe("fetchGmailMessages", () => {
   afterEach(() => mock.restoreAll());
 
   // Gmail lists newest first; ids here are numbered so higher = newer.
-  function gmailServer(opts: { keyword: string[]; board?: string[]; rateLimitFrom?: number }) {
+  // Serves `keyword` (newest first) in pages of up to `pageSize`, like messages.list.
+  function gmailServer(opts: { keyword: string[]; rateLimitFrom?: number; pageSize?: number; queries?: string[] }) {
     let gets = 0;
     return mock.method(globalThis, "fetch", async (input: string | URL) => {
       const url = new URL(String(input));
       if (url.pathname.endsWith("/messages")) {
-        const q = url.searchParams.get("q") ?? "";
-        const ids = q.includes("linkedin") ? (opts.board ?? []) : opts.keyword;
-        return Response.json({ messages: ids.map((id) => ({ id })) });
+        opts.queries?.push(url.searchParams.get("q") ?? "");
+        const size = Math.min(opts.pageSize ?? 500, Number(url.searchParams.get("maxResults")));
+        const start = Number(url.searchParams.get("pageToken") ?? 0);
+        const page = opts.keyword.slice(start, start + size);
+        const more = start + size < opts.keyword.length;
+        return Response.json({
+          messages: page.map((id) => ({ id })),
+          ...(more && { nextPageToken: String(start + size) }),
+        });
       }
       gets++;
       if (opts.rateLimitFrom !== undefined && gets > opts.rateLimitFrom) {
@@ -194,8 +202,8 @@ describe("fetchGmailMessages", () => {
     }, clock().deps);
     assert.equal(handled, 150);
     assert.deepEqual(summary, { fetched: 150, moreRemaining: true, rateLimited: false });
-    // 2 list calls + 150 message fetches
-    assert.equal(fetchMock.mock.callCount(), 152);
+    // 1 list call + 150 message fetches
+    assert.equal(fetchMock.mock.callCount(), 151);
   });
 
   it("stops with partial success on a persistent rate limit, keeping saved batches", async () => {
@@ -226,11 +234,94 @@ describe("fetchGmailMessages", () => {
     assert.deepEqual(summary, { fetched: 0, moreRemaining: true, rateLimited: true });
   });
 
+  it("lists one combined query so job-board and keyword mail share one date order", async () => {
+    const queries: string[] = [];
+    gmailServer({ keyword: newestFirst(3), queries });
+    await fetchGmailMessages("t", 30, new Set(), async () => {}, clock().deps);
+    assert.equal(queries.length, 1);
+    assert.match(queries[0], /^newer_than:30d \(\(.*-category:promotions\) OR \(from:\(jobs-noreply@linkedin\.com/);
+  });
+
+  it("reaches the oldest unseen messages past the first 500 listed", async () => {
+    // 700 matches; the newest 500 were saved by earlier runs.
+    const all = newestFirst(700);
+    const saved = new Set(all.slice(0, 500));
+    gmailServer({ keyword: all });
+    const batches: string[][] = [];
+    const summary = await fetchGmailMessages(
+      "t",
+      30,
+      saved,
+      async (b) => void batches.push(b.map((m) => m.messageId)),
+      clock().deps
+    );
+    assert.deepEqual(batches[0], ["m1", "m2", "m3", "m4", "m5"]);
+    assert.deepEqual(summary, { fetched: 150, moreRemaining: true, rateLimited: false });
+
+    // Once only the newest are left, the run reports done.
+    gmailServer({ keyword: all });
+    const done = await fetchGmailMessages(
+      "t",
+      30,
+      new Set(all.slice(0, 650)),
+      async () => {},
+      clock().deps
+    );
+    assert.deepEqual(done, { fetched: 50, moreRemaining: false, rateLimited: false });
+  });
+
   it("still throws auth errors", async () => {
     mock.method(globalThis, "fetch", async () => googleError(401, "authError", "Invalid Credentials"));
     await assert.rejects(
       fetchGmailMessages("t", 90, new Set(), async () => {}, clock().deps),
       MailAuthError
     );
+  });
+});
+
+describe("fetchOutlookMessages", () => {
+  afterEach(() => mock.restoreAll());
+
+  it("saves the whole window oldest first, not page by page newest first", async () => {
+    // Graph returns newest first: page 1 has the interview, page 2 the confirmation.
+    const msg = (id: string, day: number) => ({
+      id,
+      conversationId: id,
+      receivedDateTime: new Date(Date.UTC(2026, 10, day)).toISOString(),
+      from: { emailAddress: { name: "Acme", address: "jobs@acme.example" } },
+      subject: id,
+      bodyPreview: "",
+    });
+    const pages = [
+      { value: [msg("interview", 20), msg("other", 15)], "@odata.nextLink": "https://graph.microsoft.com/next" },
+      { value: [msg("confirmation", 10)] },
+    ];
+    mock.method(globalThis, "fetch", async () => Response.json(pages.shift()));
+    const order: string[] = [];
+    const summary = await fetchOutlookMessages("t", 30, new Set(), async (b) => {
+      order.push(...b.map((m) => m.messageId));
+    });
+    assert.deepEqual(order, ["confirmation", "other", "interview"]);
+    assert.deepEqual(summary, { fetched: 3, moreRemaining: false, rateLimited: false });
+  });
+
+  it("saves nothing when rate limited partway through the window", async () => {
+    mock.method(console, "warn", () => {});
+    mock.method(console, "error", () => {});
+    let calls = 0;
+    mock.method(globalThis, "fetch", async () =>
+      calls++ === 0
+        ? Response.json({ value: [], "@odata.nextLink": "https://graph.microsoft.com/next" })
+        : new Response(JSON.stringify({ error: { code: "TooManyRequests", message: "slow" } }), {
+            status: 429,
+            headers: { "retry-after": "0" },
+          })
+    );
+    let handled = 0;
+    const summary = await fetchOutlookMessages("t", 30, new Set(), async () => {
+      handled++;
+    });
+    assert.equal(handled, 0);
+    assert.deepEqual(summary, { fetched: 0, moreRemaining: true, rateLimited: true });
   });
 });

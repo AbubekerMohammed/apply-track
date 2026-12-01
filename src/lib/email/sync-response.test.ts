@@ -69,6 +69,7 @@ describe("syncResponse", () => {
     const res = syncResponse(
       outcome({
         syncedProviders: [],
+        fetched: 0,
         errors: [{ provider: "gmail", message: "Gmail access expired. Please reconnect.", reconnect: true }],
       })
     );
@@ -76,8 +77,22 @@ describe("syncResponse", () => {
     assert.equal("retryAfterSeconds" in (await res.json()), false);
   });
 
+  it("returns saved progress with the error when a sync failed partway", async () => {
+    const res = syncResponse(
+      outcome({
+        syncedProviders: [],
+        fetched: 10,
+        errors: [{ provider: "gmail", message: "Could not sync Gmail right now. Try again shortly.", reconnect: false }],
+      })
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.fetched, 10);
+    assert.equal(body.errors.length, 1);
+  });
+
   it("returns 400 when no inbox is connected", async () => {
-    const res = syncResponse(outcome({ syncedProviders: [] }));
+    const res = syncResponse(outcome({ syncedProviders: [], fetched: 0 }));
     assert.equal(res.status, 400);
   });
 });

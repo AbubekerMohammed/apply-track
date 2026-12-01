@@ -39,8 +39,9 @@ export function syncResponse(outcome: UserSyncOutcome) {
   }
 
   // 502 only when nothing could be synced at all. A run stopped early by the
-  // cap or a rate limit is a success with moreRemaining set.
-  if (outcome.syncedProviders.length === 0) {
+  // cap or a rate limit is a success with moreRemaining set, and one that saved
+  // some batches before failing returns them alongside its errors.
+  if (outcome.syncedProviders.length === 0 && outcome.fetched === 0) {
     return NextResponse.json(
       { error: outcome.errors.map((e) => e.message).join(" "), errors: outcome.errors },
       { status: 502 }
