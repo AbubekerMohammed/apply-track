@@ -60,6 +60,11 @@ export async function processAndSyncEmails(
     orderBy: { updatedAt: "desc" },
   });
 
+  // Fetched but not stored as events; recorded so later syncs don't fetch them again.
+  const skipped: Array<{ userId: string; provider: string; messageId: string; date: Date }> = [];
+  const skip = (m: NormalizedEmailMessage) =>
+    skipped.push({ userId, provider: m.provider, messageId: m.messageId, date: m.date });
+
   for (const message of ordered) {
     const key = `${message.provider}:${message.messageId}`;
     if (seenKeys.has(key)) {
@@ -85,14 +90,17 @@ export async function processAndSyncEmails(
     });
     if (crossProviderDuplicate) {
       result.duplicatesSkipped++;
+      skip(message);
       continue;
     }
 
     const extracted = await classifyEmail(message);
 
-    // Mail that isn't about a job application is ignored entirely and never stored.
+    // Mail that isn't about a job application is never stored; only its ID is
+    // remembered so it isn't fetched again.
     if (extracted.classification === "other") {
       result.unrelatedSkipped++;
+      skip(message);
       continue;
     }
     result.totalProcessed++;
@@ -189,6 +197,10 @@ export async function processAndSyncEmails(
       if ((err as { code?: string }).code !== "P2002") throw err;
       result.duplicatesSkipped++;
     }
+  }
+
+  if (skipped.length) {
+    await prisma.skippedEmail.createMany({ data: skipped, skipDuplicates: true });
   }
 
   return result;

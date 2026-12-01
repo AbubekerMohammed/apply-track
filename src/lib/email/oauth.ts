@@ -110,6 +110,9 @@ async function requestToken(
 
 export class MailAuthError extends Error {}
 
+/** The provider rejected the request because of how this app is set up, not the user's grant. */
+export class MailConfigError extends Error {}
+
 export async function exchangeCode(
   req: Request,
   provider: MailProvider,

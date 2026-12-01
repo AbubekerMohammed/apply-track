@@ -20,6 +20,8 @@ model User {
   updatedAt     DateTime  @updatedAt
   // Bumped to revoke every JWT issued before it (checked in the jwt callback).
   sessionVersion Int      @default(0)
+  // Set while an inbox sync runs, so a second one doesn't start. Ignored after 5 minutes.
+  emailSyncStartedAt DateTime?
 
   accounts      Account[]
   sessions      Session[]
@@ -28,6 +30,7 @@ model User {
   outreaches    Outreach[]
   targetCompanies TargetCompany[]
   emailEvents   EmailEvent[]
+  skippedEmails SkippedEmail[]
 }
 
 model Account {
@@ -189,4 +192,21 @@ model EmailEvent {
   @@unique([userId, provider, messageId])
   @@index([userId])
   @@index([applicationId])
+}
+
+// Messages a sync fetched but didn't store as an EmailEvent (unrelated mail, or
+// a copy of one already stored from the other inbox), so later syncs skip them.
+// Only the ID and date are kept, never the content.
+model SkippedEmail {
+  id        String   @id @default(cuid())
+  userId    String
+  provider  String   // gmail, outlook
+  messageId String
+  date      DateTime
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider, messageId])
+  @@index([userId, provider, date])
 }
